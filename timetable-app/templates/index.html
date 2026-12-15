@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="pl" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Plan Zajęć DSW</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link href="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.15/index.global.min.css" rel="stylesheet" />
+  <script src="https://cdn.jsdelivr.net/npm/fullcalendar@6.1.15/index.global.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@fullcalendar/core@6.1.15/locales/pl.global.min.js"></script>
+  <style>
+    :root {
+      --fc-border-color: #27272a;
+      --fc-page-bg-color: #09090b;
+      --fc-neutral-bg-color: #18181b;
+      --fc-list-event-hover-bg-color: #27272a;
+      --fc-today-bg-color: rgba(14, 165, 233, 0.08);
+    }
+
+    body {
+      background-color: #09090b;
+      color: #f4f4f5;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    .fc {
+      font-size: 0.875rem;
+    }
+
+    .fc .fc-toolbar-title {
+      font-size: 1.15rem;
+      font-weight: 600;
+      color: #f4f4f5;
+    }
+
+    .fc .fc-button-primary {
+      background-color: #18181b;
+      border-color: #3f3f46;
+      color: #e4e4e7;
+      font-weight: 500;
+      text-transform: capitalize;
+    }
+
+    .fc .fc-button-primary:hover {
+      background-color: #27272a;
+      border-color: #52525b;
+    }
+
+    .fc .fc-button-primary:not(:disabled).fc-button-active,
+    .fc .fc-button-primary:not(:disabled):active {
+      background-color: #0284c7;
+      border-color: #0284c7;
+      color: #ffffff;
+    }
+
+    .fc-theme-standard td,
+    .fc-theme-standard th {
+      border-color: #27272a;
+    }
+
+    .fc-col-header-cell-cushion,
+    .fc-daygrid-day-number,
+    .fc-timegrid-slot-label-cushion {
+      color: #a1a1aa;
+    }
+
+    .fc-event {
+      border-radius: 6px;
+      padding: 2px 4px;
+      font-size: 0.78rem;
+      cursor: pointer;
+      transition: filter 0.15s ease;
+    }
+
+    .fc-event:hover {
+      filter: brightness(1.12);
+    }
+
+    .event-canceled .fc-event-title,
+    .event-canceled .fc-list-event-title {
+      text-decoration: line-through;
+      opacity: 0.85;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+  <!-- Top Bar -->
+  <header class="border-b border-zinc-800 bg-zinc-950/90 sticky top-0 z-30 backdrop-blur">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+      <div class="flex items-center justify-between">
+        <div>
+          <h1 class="text-lg font-bold tracking-tight text-white">Plan Zajęć DSW</h1>
+          <p id="current-tok-subtitle" class="text-xs text-zinc-400">Ładowanie kierunków...</p>
+        </div>
+      </div>
+
+      <!-- Controls -->
+      <div class="flex flex-wrap items-center gap-2.5">
+        <!-- Tok / Kierunek selector -->
+        <div class="flex flex-col sm:flex-row sm:items-center gap-1">
+          <label for="tok-select" class="text-xs text-zinc-400 sr-only">Kierunek / Tok</label>
+          <select
+            id="tok-select"
+            class="bg-zinc-900 border border-zinc-700 text-zinc-100 text-sm rounded-lg px-3 py-1.5 max-w-xs sm:max-w-sm focus:outline-none focus:border-sky-500"
+          >
+            <option value="">Ładowanie toków...</option>
+          </select>
+        </div>
+
+        <!-- Group selector -->
+        <div class="flex flex-col sm:flex-row sm:items-center gap-1">
+          <label for="group-select" class="text-xs text-zinc-400 sr-only">Grupa</label>
+          <select
+            id="group-select"
+            class="bg-zinc-900 border border-zinc-700 text-zinc-100 text-sm rounded-lg px-3 py-1.5 focus:outline-none focus:border-sky-500"
+          >
+            <option value="all">Wszystkie grupy</option>
+          </select>
+        </div>
+
+        <!-- ICS Export -->
+        <a
+          id="ics-download-btn"
+          href="/api/calendar.ics"
+          class="inline-flex items-center gap-1.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-sm font-medium px-3 py-1.5 rounded-lg transition"
+          title="Pobierz lub zasubskrybuj plik kalendarza .ics"
+        >
+          <span>Eksport .ics</span>
+        </a>
+
+        <!-- Manual Refresh -->
+        <button
+          id="refresh-btn"
+          type="button"
+          class="inline-flex items-center gap-1.5 bg-sky-600 hover:bg-sky-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium px-3 py-1.5 rounded-lg transition"
+        >
+          <span id="refresh-btn-text">Odśwież plan</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Legend -->
+    <div class="max-w-7xl mx-auto px-4 pb-2.5 flex flex-wrap items-center gap-4 text-xs text-zinc-400">
+      <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-[#0284c7]"></span>Wykład</span>
+      <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-[#0d9488]"></span>Ćwiczenia / Lab</span>
+      <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-[#8b5cf6]"></span>Zdalnie</span>
+      <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-[#ef4444]"></span>Odwołane</span>
+      <span id="status-banner" class="ml-auto text-xs text-amber-400 hidden"></span>
+    </div>
+  </header>
+
+  <!-- Calendar Container -->
+  <main class="flex-1 max-w-7xl w-full mx-auto px-4 py-4">
+    <div class="bg-zinc-950 border border-zinc-800 rounded-xl p-3 sm:p-4 shadow-xl">
+      <div id="calendar"></div>
+    </div>
+  </main>
+
+  <!-- Event Details Modal -->
+  <div id="event-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+    <div class="bg-zinc-900 border border-zinc-700 rounded-xl max-w-md w-full p-5 shadow-2xl">
+      <div class="flex items-start justify-between gap-3 border-b border-zinc-800 pb-3">
+        <div>
+          <span id="modal-badge" class="inline-block text-[11px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-sky-500/20 text-sky-300 mb-1">Zajęcia</span>
+          <h2 id="modal-title" class="text-base font-bold text-white leading-snug">Przedmiot</h2>
+        </div>
+        <button id="modal-close" type="button" class="text-zinc-400 hover:text-white text-xl leading-none px-1">&times;</button>
+      </div>
+
+      <dl class="mt-4 space-y-2.5 text-sm">
+        <div class="flex justify-between gap-4">
+          <dt class="text-zinc-400">Termin:</dt>
+          <dd id="modal-time" class="text-zinc-100 font-medium text-right">-</dd>
+        </div>
+        <div class="flex justify-between gap-4">
+          <dt class="text-zinc-400">Sala:</dt>
+          <dd id="modal-room" class="text-zinc-100 font-medium text-right">-</dd>
+        </div>
+        <div class="flex justify-between gap-4">
+          <dt class="text-zinc-400">Grupy:</dt>
+          <dd id="modal-group" class="text-zinc-100 text-right">-</dd>
+        </div>
+        <div class="flex justify-between gap-4">
+          <dt class="text-zinc-400">Zaliczenie:</dt>
+          <dd id="modal-exam" class="text-zinc-100 text-right">-</dd>
+        </div>
+        <div id="modal-notes-row" class="pt-2 border-t border-zinc-800 hidden">
+          <dt class="text-zinc-400 text-xs mb-1">Uwagi:</dt>
+          <dd id="modal-notes" class="text-amber-300 text-xs bg-zinc-950 p-2 rounded border border-zinc-800 whitespace-pre-wrap"></dd>
+        </div>
+      </dl>
+    </div>
+  </div>
+
+  <script>
+    const STORAGE_TOK_KEY = 'dsw_selected_tok';
+    const STORAGE_GROUP_KEY = 'dsw_selected_group';
+
+    const tokSelect = document.getElementById('tok-select');
+    const groupSelect = document.getElementById('group-select');
+    const icsBtn = document.getElementById('ics-download-btn');
+    const refreshBtn = document.getElementById('refresh-btn');
+    const refreshBtnText = document.getElementById('refresh-btn-text');
+    const statusBanner = document.getElementById('status-banner');
+    const subtitleEl = document.getElementById('current-tok-subtitle');
+
+    const modal = document.getElementById('event-modal');
+    const modalClose = document.getElementById('modal-close');
+
+    let calendar = null;
+
+    function showStatus(msg, isError = false) {
+      statusBanner.textContent = msg;
+      statusBanner.classList.remove('hidden', 'text-amber-400', 'text-red-400', 'text-emerald-400');
+      statusBanner.classList.add(isError ? 'text-red-400' : 'text-emerald-400');
+      setTimeout(() => statusBanner.classList.add('hidden'), 6000);
+    }
+
+    function updateIcsLink() {
+      const tok = tokSelect.value;
+      const group = groupSelect.value || 'all';
+      const params = new URLSearchParams();
+      if (tok) params.set('tok', tok);
+      if (group) params.set('group', group);
+      icsBtn.href = `/api/calendar.ics?${params.toString()}`;
+    }
+
+    function populateGroupsFromEvents(events) {
+      const savedGroup = localStorage.getItem(STORAGE_GROUP_KEY) || 'all';
+      const groupNumbers = new Set();
+
+      events.forEach(ev => {
+        const grp = (ev.extendedProps?.group || '').toLowerCase().replace(/ć/g, 'c');
+        const matches = grp.match(/cw\s*(\d+)/g);
+        if (matches) {
+          matches.forEach(m => {
+            const num = m.replace(/\D+/g, '');
+            if (num) groupNumbers.add(num);
+          });
+        }
+      });
+
+      const sortedNums = Array.from(groupNumbers).sort((a, b) => Number(a) - Number(b));
+      let optionsHtml = `<option value="all">Wszystkie grupy (wykłady + ćw.)</option>`;
+      sortedNums.forEach(num => {
+        optionsHtml += `<option value="cw${num}">Grupa ćw. ${num} (+ wykłady)</option>`;
+      });
+
+      groupSelect.innerHTML = optionsHtml;
+      if ([...groupSelect.options].some(o => o.value === savedGroup)) {
+        groupSelect.value = savedGroup;
+      } else {
+        groupSelect.value = 'all';
+      }
+      updateIcsLink();
+    }
+
+    async function loadToks() {
+      try {
+        const res = await fetch('/api/toks');
+        const toks = await res.json();
+
+        if (!Array.isArray(toks) || toks.length === 0) {
+          tokSelect.innerHTML = '<option value="">Brak pobranych planów (kliknij Odśwież)</option>';
+          subtitleEl.textContent = 'Brak danych w pliku CSV';
+          return;
+        }
+
+        tokSelect.innerHTML = toks
+          .map(t => `<option value="${t.id}">${t.name}</option>`)
+          .join('');
+
+        const savedTok = localStorage.getItem(STORAGE_TOK_KEY);
+        if (savedTok && toks.some(t => String(t.id) === String(savedTok))) {
+          tokSelect.value = savedTok;
+        }
+
+        const selectedOption = tokSelect.options[tokSelect.selectedIndex];
+        subtitleEl.textContent = selectedOption ? selectedOption.text : '';
+        updateIcsLink();
+      } catch (err) {
+        console.error('Błąd pobierania toków:', err);
+        tokSelect.innerHTML = '<option value="">Błąd ładowania kierunków</option>';
+      }
+    }
+
+    async function fetchFilteredEvents() {
+      const tok = tokSelect.value;
+      const group = groupSelect.value || 'all';
+      const params = new URLSearchParams();
+      if (tok) params.set('tok', tok);
+      if (group) params.set('group', group);
+
+      const res = await fetch(`/api/events?${params.toString()}`);
+      return await res.json();
+    }
+
+    async function refreshGroupsForSelectedTok() {
+      const tok = tokSelect.value;
+      const params = new URLSearchParams();
+      if (tok) params.set('tok', tok);
+      params.set('group', 'all');
+
+      const res = await fetch(`/api/events?${params.toString()}`);
+      const allTokEvents = await res.json();
+      populateGroupsFromEvents(allTokEvents);
+    }
+
+    function openEventModal(event) {
+      const props = event.extendedProps || {};
+      document.getElementById('modal-title').textContent = props.subject || event.title;
+      document.getElementById('modal-room').textContent = props.room || 'Brak sali';
+      document.getElementById('modal-group').textContent = props.group || 'N/A';
+      document.getElementById('modal-exam').textContent = props.exam || 'Brak informacji';
+
+      const dateStr = event.start ? event.start.toLocaleDateString('pl-PL', {
+        weekday: 'long', year: 'numeric', month: '2-digit', day: '2-digit'
+      }) : '';
+      document.getElementById('modal-time').textContent = `${dateStr}, ${props.startTime || ''} – ${props.endTime || ''}`;
+
+      const badge = document.getElementById('modal-badge');
+      if (props.isCanceled) {
+        badge.textContent = 'Odwołane';
+        badge.className = 'inline-block text-[11px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-red-500/20 text-red-300 mb-1';
+      } else if (props.isLecture) {
+        badge.textContent = 'Wykład';
+        badge.className = 'inline-block text-[11px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-sky-500/20 text-sky-300 mb-1';
+      } else {
+        badge.textContent = 'Ćwiczenia / Lab';
+        badge.className = 'inline-block text-[11px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-teal-500/20 text-teal-300 mb-1';
+      }
+
+      const notesRow = document.getElementById('modal-notes-row');
+      const notesEl = document.getElementById('modal-notes');
+      if (props.notes && props.notes.trim()) {
+        notesEl.textContent = props.notes.trim();
+        notesRow.classList.remove('hidden');
+      } else {
+        notesRow.classList.add('hidden');
+      }
+
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+    }
+
+    function closeEventModal() {
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+    }
+
+    modalClose.addEventListener('click', closeEventModal);
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) closeEventModal();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeEventModal();
+    });
+
+    tokSelect.addEventListener('change', async () => {
+      localStorage.setItem(STORAGE_TOK_KEY, tokSelect.value);
+      const selectedOption = tokSelect.options[tokSelect.selectedIndex];
+      subtitleEl.textContent = selectedOption ? selectedOption.text : '';
+      await refreshGroupsForSelectedTok();
+      updateIcsLink();
+      if (calendar) calendar.refetchEvents();
+    });
+
+    groupSelect.addEventListener('change', () => {
+      localStorage.setItem(STORAGE_GROUP_KEY, groupSelect.value);
+      updateIcsLink();
+      if (calendar) calendar.refetchEvents();
+    });
+
+    refreshBtn.addEventListener('click', async () => {
+      refreshBtn.disabled = true;
+      refreshBtnText.textContent = 'Aktualizowanie...';
+      try {
+        const res = await fetch('/api/refresh', { method: 'POST' });
+        const data = await res.json();
+        showStatus(data.message || 'Zakończono', !res.ok);
+        if (res.ok) {
+          await loadToks();
+          await refreshGroupsForSelectedTok();
+          if (calendar) calendar.refetchEvents();
+        }
+      } catch (err) {
+        showStatus('Błąd połączenia podczas aktualizacji.', true);
+      } finally {
+        refreshBtn.disabled = false;
+        refreshBtnText.textContent = 'Odśwież plan';
+      }
+    });
+
+    document.addEventListener('DOMContentLoaded', async () => {
+      await loadToks();
+      await refreshGroupsForSelectedTok();
+
+      const isMobile = window.innerWidth < 768;
+      const calendarEl = document.getElementById('calendar');
+
+      calendar = new FullCalendar.Calendar(calendarEl, {
+        locale: 'pl',
+        firstDay: 1,
+        initialView: isMobile ? 'listWeek' : 'timeGridWeek',
+        headerToolbar: {
+          left: 'prev,next today',
+          center: 'title',
+          right: 'dayGridMonth,timeGridWeek,listWeek'
+        },
+        slotMinTime: '07:30:00',
+        slotMaxTime: '21:30:00',
+        allDaySlot: false,
+        nowIndicator: true,
+        height: 'auto',
+        events: async (info, successCallback, failureCallback) => {
+          try {
+            const events = await fetchFilteredEvents();
+            successCallback(events);
+          } catch (err) {
+            failureCallback(err);
+          }
+        },
+        eventClick: (info) => {
+          info.jsEvent.preventDefault();
+          openEventModal(info.event);
+        }
+      });
+
+      calendar.render();
+    });
+  </script>
+</body>
+</html>
