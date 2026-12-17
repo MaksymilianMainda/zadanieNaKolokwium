@@ -1,11 +1,11 @@
 import asyncio
-import csv
 import logging
 import os
 import re
 from datetime import datetime
 from urllib.parse import urljoin
 
+import pandas as pd
 from playwright.async_api import async_playwright
 
 logger = logging.getLogger(__name__)
@@ -16,12 +16,8 @@ INDEX_URL = "https://harmonogramy.ideis.pl/Plany/ZnajdzTok?TrybStudiowId=-1&Wydz
 
 def get_target_academic_years() -> list[str]:
     now = datetime.now()
-    current_start_year = now.year if now.month >= 9 else now.year - 1
-    next_start_year = current_start_year + 1
-    return [
-        f"{current_start_year}/{current_start_year + 1}",
-        f"{next_start_year}/{next_start_year + 1}",
-    ]
+    start_year = now.year if now.month >= 9 else now.year - 1
+    return [f"{start_year}/{start_year + 1}", f"{start_year + 1}/{start_year + 2}"]
 
 
 def sanitize_filename(raw_name: str, max_len: int = 140) -> str:
@@ -31,6 +27,15 @@ def sanitize_filename(raw_name: str, max_len: int = 140) -> str:
     name = re.sub(r'[\\/:*?"<>|]+', "_", name)
     name = re.sub(r"_+", "_", name).strip("_")
     return name[:max_len].rstrip("_")
+
+
+def read_schedule_csv(path: str) -> pd.DataFrame | None:
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return None
+
+    df = pd.read_csv(path, sep=None, engine="python", encoding="utf-8-sig")
+    df = df.dropna(how="all")
+    return None if df.empty else df
 
 
 async def accept_cookies(page):
@@ -48,36 +53,30 @@ async def collect_tok_links(page, target_years: list[str]) -> list[dict]:
     logger.info(f"Navigating to index page: {INDEX_URL}")
     await page.goto(INDEX_URL, timeout=30000, wait_until="domcontentloaded")
     await accept_cookies(page)
-
     await page.wait_for_selector('a[href*="/Plany/PlanyTokow/"]', timeout=20000)
 
-    discovered = {}
+    discovered: dict[str, dict] = {}
     page_num = 1
 
     while True:
         logger.info(f"Scanning directory page {page_num}...")
         links = page.locator('a[href*="/Plany/PlanyTokow/"]')
-        link_count = await links.count()
 
-        for i in range(link_count):
+        for i in range(await links.count()):
             link = links.nth(i)
             href = await link.get_attribute("href")
             if not href:
                 continue
 
             link_text = " ".join((await link.inner_text()).split())
-
-            row = link.locator("xpath=ancestor::tr[1]")
-            row_text = re.sub(r"<!--.*?-->", "", await row.inner_text(), flags=re.DOTALL)
+            row_text = re.sub(r"<!--.*?-->", "", await link.locator("xpath=ancestor::tr[1]").inner_text(), flags=re.DOTALL)
             row_text = " ".join(row_text.split())
 
             has_year_tag = bool(re.search(r"20\d{2}/20\d{2}", row_text))
             matches_year = any(yr in row_text for yr in target_years)
 
             if not has_year_tag or matches_year:
-                full_url = urljoin(BASE_URL, href)
                 tok_id = href.rstrip("/").split("/")[-1]
-
                 label = link_text
                 year_match = re.search(r"20\d{2}/20\d{2}\s*(?:Zima|Lato)?", row_text, re.I)
                 if year_match and year_match.group(0).split()[0] not in label:
@@ -86,7 +85,7 @@ async def collect_tok_links(page, target_years: list[str]) -> list[dict]:
                 discovered[tok_id] = {
                     "id": tok_id,
                     "name": label,
-                    "url": full_url,
+                    "url": urljoin(BASE_URL, href),
                 }
 
         next_btn = page.locator(
@@ -117,8 +116,7 @@ async def collect_tok_links(page, target_years: list[str]) -> list[dict]:
     return list(discovered.values())
 
 
-async def scrape_single_tok(page, tok: dict, raw_dir: str) -> str | None:
-
+async def scrape_single_tok(page, tok: dict, raw_dir: str) -> pd.DataFrame | None:
     tok_id = tok["id"]
     await page.goto(tok["url"], timeout=30000, wait_until="domcontentloaded")
 
@@ -128,7 +126,7 @@ async def scrape_single_tok(page, tok: dict, raw_dir: str) -> str | None:
             el = page.locator(selector).first
             if await el.count() > 0:
                 heading_text = " ".join((await el.inner_text()).split())
-                if heading_text and len(heading_text) > 5:
+                if len(heading_text) > 5:
                     raw_label = heading_text
                     tok["name"] = raw_label
                     break
@@ -141,12 +139,10 @@ async def scrape_single_tok(page, tok: dict, raw_dir: str) -> str | None:
 
     radio = page.locator("#RadioList_Termin3")
     label = page.locator('label[for="RadioList_Termin3"]')
-
     if await label.is_visible():
         await label.click()
     else:
         await radio.click(force=True)
-
     if not await radio.is_checked():
         await radio.check(force=True)
 
@@ -164,57 +160,30 @@ async def scrape_single_tok(page, tok: dict, raw_dir: str) -> str | None:
     download = await download_info.value
     await download.save_as(temp_path)
 
-    if not os.path.exists(temp_path) or os.path.getsize(temp_path) == 0:
-        raise ValueError(f"[{tok_id}] Downloaded file is empty.")
-
-    with open(temp_path, "r", encoding="utf-8-sig", errors="ignore") as f:
-        lines = [line.strip() for line in f if line.strip()]
-
-    if len(lines) < 2:
-        os.remove(temp_path)
-        logger.warning(f"[{tok_id}] Schedule empty ({len(lines)} lines). Skipping.")
+    df = read_schedule_csv(temp_path)
+    if df is None:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        logger.warning(f"[{tok_id}] Schedule empty. Skipping.")
         return None
 
     os.replace(temp_path, save_path)
-    logger.info(f"[{tok_id}] Saved {len(lines)} lines -> {save_path}")
-    return save_path
+    df.insert(0, "NazwaToku", tok["name"])
+    df.insert(0, "TokId", tok["id"])
+    logger.info(f"[{tok_id}] Saved {len(df)} rows -> {save_path}")
+    return df
 
 
-def merge_csvs(downloaded_items: list[tuple[dict, str]], merged_path: str):
-    if not downloaded_items:
-        logger.warning("No CSV files to merge.")
+def merge_dataframes(frames: list[pd.DataFrame], merged_path: str):
+    if not frames:
+        logger.warning("No DataFrames to merge.")
         return
 
     temp_merged = f"{merged_path}.tmp"
-    header_written = False
-
-    with open(temp_merged, "w", encoding="utf-8-sig", newline="") as out_f:
-        writer = None
-
-        for tok, csv_path in downloaded_items:
-            with open(csv_path, "r", encoding="utf-8-sig", errors="ignore") as in_f:
-                sample = in_f.read(2048)
-                in_f.seek(0)
-                delimiter = ";" if sample.count(";") >= sample.count(",") else ","
-
-                if writer is None:
-                    writer = csv.writer(out_f, delimiter=delimiter)
-
-                reader = csv.reader(in_f, delimiter=delimiter)
-                rows = [r for r in reader if any(cell.strip() for cell in r)]
-                if not rows:
-                    continue
-
-                header, data_rows = rows[0], rows[1:]
-                if not header_written:
-                    writer.writerow(["TokId", "NazwaToku", *header])
-                    header_written = True
-
-                for r in data_rows:
-                    writer.writerow([tok["id"], tok["name"], *r])
-
+    merged_df = pd.concat(frames, ignore_index=True)
+    merged_df.to_csv(temp_merged, index=False, encoding="utf-8-sig")
     os.replace(temp_merged, merged_path)
-    logger.info(f"Master CSV written to: {merged_path}")
+    logger.info(f"Master CSV ({len(merged_df)} rows) written to: {merged_path}")
 
 
 async def run():
@@ -239,18 +208,18 @@ async def run():
 
         try:
             toks = await collect_tok_links(page, target_years)
-            successful = []
+            frames: list[pd.DataFrame] = []
 
             for tok in toks:
                 try:
-                    csv_path = await scrape_single_tok(page, tok, raw_dir)
-                    if csv_path:
-                        successful.append((tok, csv_path))
+                    df = await scrape_single_tok(page, tok, raw_dir)
+                    if df is not None:
+                        frames.append(df)
                 except Exception as e:
                     logger.error(f"[{tok['id']}] Failed to scrape {tok['name']}: {e}")
 
-            merge_csvs(successful, merged_path)
-            logger.info(f"Done! Scraped {len(successful)}/{len(toks)} groups.")
+            merge_dataframes(frames, merged_path)
+            logger.info(f"Done! Scraped {len(frames)}/{len(toks)} groups.")
 
         finally:
             await browser.close()
