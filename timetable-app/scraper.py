@@ -11,7 +11,11 @@ from playwright.async_api import async_playwright
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://harmonogramy.ideis.pl"
-INDEX_URL = "https://harmonogramy.ideis.pl/Plany/ZnajdzTok?TrybStudiowId=-1&WydzialId=5453&naborId=-1&kierunekId=&specjalnoscId="
+INDEX_URL = (
+    "https://harmonogramy.ideis.pl/Plany/ZnajdzTok"
+    "?TrybStudiowId=-1&WydzialId=5453&naborId=-1&kierunekId=&specjalnoscId="
+)
+CONCURRENCY = 5
 
 
 def get_target_academic_years() -> list[str]:
@@ -40,19 +44,24 @@ def read_schedule_csv(path: str) -> pd.DataFrame | None:
 
 async def accept_cookies(page):
     try:
-        cookie_btn = page.locator("#cookieConsentModal button", has_text=re.compile(r"Zezw", re.I))
-        if await cookie_btn.is_visible(timeout=2500):
-            await cookie_btn.click()
-            await page.wait_for_selector("#cookieConsentModal", state="hidden", timeout=3000)
-            logger.info("Cookie consent accepted.")
+        accept_btn = page.locator('#modal-container button[name="Action"][value="Accept"]')
+        await accept_btn.wait_for(state="visible", timeout=5000)
+        await accept_btn.click()
+        await page.wait_for_load_state("domcontentloaded", timeout=10000)
+        logger.info("Cookie consent accepted.")
     except Exception:
-        pass
+        logger.debug("Cookie modal did not appear or was already dismissed.")
 
 
 async def collect_tok_links(page, target_years: list[str]) -> list[dict]:
     logger.info(f"Navigating to index page: {INDEX_URL}")
     await page.goto(INDEX_URL, timeout=30000, wait_until="domcontentloaded")
     await accept_cookies(page)
+
+    if "/Plany/ZnajdzTok" not in page.url:
+        logger.info(f"Redirected to {page.url} after cookie consent. Returning to index page...")
+        await page.goto(INDEX_URL, timeout=30000, wait_until="domcontentloaded")
+
     await page.wait_for_selector('a[href*="/Plany/PlanyTokow/"]', timeout=20000)
 
     discovered: dict[str, dict] = {}
@@ -61,21 +70,34 @@ async def collect_tok_links(page, target_years: list[str]) -> list[dict]:
     while True:
         logger.info(f"Scanning directory page {page_num}...")
         links = page.locator('a[href*="/Plany/PlanyTokow/"]')
+        count = await links.count()
 
-        for i in range(await links.count()):
+        page_has_any_year = False
+        page_matches = 0
+
+        for i in range(count):
             link = links.nth(i)
             href = await link.get_attribute("href")
             if not href:
                 continue
 
             link_text = " ".join((await link.inner_text()).split())
-            row_text = re.sub(r"<!--.*?-->", "", await link.locator("xpath=ancestor::tr[1]").inner_text(), flags=re.DOTALL)
+            row_text = re.sub(
+                r"<!--.*?-->",
+                "",
+                await link.locator("xpath=ancestor::tr[1]").inner_text(),
+                flags=re.DOTALL,
+            )
             row_text = " ".join(row_text.split())
 
             has_year_tag = bool(re.search(r"20\d{2}/20\d{2}", row_text))
+            if has_year_tag:
+                page_has_any_year = True
+
             matches_year = any(yr in row_text for yr in target_years)
 
             if not has_year_tag or matches_year:
+                page_matches += 1
                 tok_id = href.rstrip("/").split("/")[-1]
                 label = link_text
                 year_match = re.search(r"20\d{2}/20\d{2}\s*(?:Zima|Lato)?", row_text, re.I)
@@ -88,11 +110,11 @@ async def collect_tok_links(page, target_years: list[str]) -> list[dict]:
                     "url": urljoin(BASE_URL, href),
                 }
 
-        next_btn = page.locator(
-            '.dxp-button[onclick*="PBN"]:not(.dxp-disabledButton), '
-            'a[title*="Następna"], '
-            'td.dxpButton_Metropolis:has-text(">"):not(.dxpDisabledButton_Metropolis)'
-        ).first
+        if page_has_any_year and page_matches == 0:
+            logger.info(f"No matching years found on page {page_num}; stopping pagination.")
+            break
+
+        next_btn = page.locator("#gridViewZnajdzTok_DXPagerBottom_PBN:not(.dxp-disabledButton)")
 
         if await next_btn.count() > 0 and await next_btn.is_visible():
             first_href_before = await page.locator('a[href*="/Plany/PlanyTokow/"]').first.get_attribute("href")
@@ -108,6 +130,7 @@ async def collect_tok_links(page, target_years: list[str]) -> list[dict]:
                 )
                 page_num += 1
             except Exception:
+                logger.warning("Timed out waiting for next page to load; stopping pagination.")
                 break
         else:
             break
@@ -119,6 +142,11 @@ async def collect_tok_links(page, target_years: list[str]) -> list[dict]:
 async def scrape_single_tok(page, tok: dict, raw_dir: str) -> pd.DataFrame | None:
     tok_id = tok["id"]
     await page.goto(tok["url"], timeout=30000, wait_until="domcontentloaded")
+    await accept_cookies(page)
+
+    if f"/Plany/PlanyTokow/{tok_id}" not in page.url:
+        logger.info(f"[{tok_id}] Redirected to {page.url} after cookie consent. Returning to schedule...")
+        await page.goto(tok["url"], timeout=30000, wait_until="domcontentloaded")
 
     raw_label = tok["name"]
     if not raw_label or raw_label.isdigit() or len(raw_label) < 5:
@@ -174,6 +202,23 @@ async def scrape_single_tok(page, tok: dict, raw_dir: str) -> pd.DataFrame | Non
     return df
 
 
+async def worker(semaphore: asyncio.Semaphore, context, tok: dict, raw_dir: str) -> pd.DataFrame | None:
+    async with semaphore:
+        page = await context.new_page()
+        try:
+            for attempt in range(1, 3):
+                try:
+                    return await scrape_single_tok(page, tok, raw_dir)
+                except Exception as e:
+                    if attempt == 1:
+                        logger.warning(f"[{tok['id']}] Attempt 1 failed ({e}); retrying...")
+                    else:
+                        logger.error(f"[{tok['id']}] Failed to scrape {tok['name']}: {e}")
+            return None
+        finally:
+            await page.close()
+
+
 def merge_dataframes(frames: list[pd.DataFrame], merged_path: str):
     if not frames:
         logger.warning("No DataFrames to merge.")
@@ -193,31 +238,32 @@ async def run():
     os.makedirs(raw_dir, exist_ok=True)
 
     target_years = get_target_academic_years()
-    logger.info(f"Starting full-school scraper for academic years: {target_years}")
+    logger.info(f"Starting full-school scraper for academic years: {target_years} (concurrency={CONCURRENCY})")
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
-            headless=True,
+            headless=False,
             args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
         )
         context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            ),
             viewport={"width": 1280, "height": 800},
+            accept_downloads=True,
         )
-        page = await context.new_page()
+        index_page = await context.new_page()
 
         try:
-            toks = await collect_tok_links(page, target_years)
-            frames: list[pd.DataFrame] = []
+            toks = await collect_tok_links(index_page, target_years)
+            await index_page.close()
 
-            for tok in toks:
-                try:
-                    df = await scrape_single_tok(page, tok, raw_dir)
-                    if df is not None:
-                        frames.append(df)
-                except Exception as e:
-                    logger.error(f"[{tok['id']}] Failed to scrape {tok['name']}: {e}")
+            semaphore = asyncio.Semaphore(CONCURRENCY)
+            tasks = [worker(semaphore, context, tok, raw_dir) for tok in toks]
+            results = await asyncio.gather(*tasks)
 
+            frames = [df for df in results if df is not None]
             merge_dataframes(frames, merged_path)
             logger.info(f"Done! Scraped {len(frames)}/{len(toks)} groups.")
 

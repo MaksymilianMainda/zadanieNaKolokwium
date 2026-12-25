@@ -133,9 +133,10 @@
         <button
           id="refresh-btn"
           type="button"
+          disabled
           class="inline-flex items-center gap-1.5 bg-sky-600 hover:bg-sky-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium px-3 py-1.5 rounded-lg transition"
         >
-          <span id="refresh-btn-text">Odśwież plan</span>
+          <span id="refresh-btn-text">Ładowanie...</span>
         </button>
       </div>
     </div>
@@ -209,12 +210,98 @@
     const modalClose = document.getElementById('modal-close');
 
     let calendar = null;
+    let remainingSeconds = 0;
+    let isRefreshRunning = false;
+    let lastObservedStatus = 'idle';
+    let statusTimeoutId = null;
 
-    function showStatus(msg, isError = false) {
+    function showStatus(msg, variant = 'success') {
+      if (!msg) return;
+      if (statusTimeoutId) {
+        clearTimeout(statusTimeoutId);
+      }
       statusBanner.textContent = msg;
       statusBanner.classList.remove('hidden', 'text-amber-400', 'text-red-400', 'text-emerald-400');
-      statusBanner.classList.add(isError ? 'text-red-400' : 'text-emerald-400');
-      setTimeout(() => statusBanner.classList.add('hidden'), 6000);
+      if (variant === 'error') {
+        statusBanner.classList.add('text-red-400');
+      } else if (variant === 'warn') {
+        statusBanner.classList.add('text-amber-400');
+      } else {
+        statusBanner.classList.add('text-emerald-400');
+      }
+      statusTimeoutId = setTimeout(() => {
+        statusBanner.classList.add('hidden');
+      }, 6000);
+    }
+
+    function formatTimer(totalSec) {
+      const clamped = Math.max(0, Number(totalSec) || 0);
+      const m = Math.floor(clamped / 60);
+      const s = clamped % 60;
+      return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
+
+    function renderRefreshButton() {
+      if (isRefreshRunning) {
+        refreshBtn.disabled = true;
+        refreshBtnText.textContent = 'Aktualizowanie...';
+        return;
+      }
+      if (remainingSeconds > 0) {
+        refreshBtn.disabled = true;
+        refreshBtnText.textContent = `Odśwież (${formatTimer(remainingSeconds)})`;
+        return;
+      }
+      refreshBtn.disabled = false;
+      refreshBtnText.textContent = 'Odśwież plan';
+    }
+
+    async function reloadScheduleData() {
+      const prevTok = tokSelect.value;
+      const prevGroup = groupSelect.value;
+      await loadToks();
+      if (prevTok && [...tokSelect.options].some(o => o.value === prevTok)) {
+        tokSelect.value = prevTok;
+        localStorage.setItem(STORAGE_TOK_KEY, prevTok);
+        const selectedOption = tokSelect.options[tokSelect.selectedIndex];
+        subtitleEl.textContent = selectedOption ? selectedOption.text : '';
+      }
+      await refreshGroupsForSelectedTok();
+      if (prevGroup && [...groupSelect.options].some(o => o.value === prevGroup)) {
+        groupSelect.value = prevGroup;
+        localStorage.setItem(STORAGE_GROUP_KEY, prevGroup);
+      }
+      updateIcsLink();
+      if (calendar) calendar.refetchEvents();
+    }
+
+    async function applyGlobalState(data, notifyIfFinished = false) {
+      const wasRunning = isRefreshRunning;
+      isRefreshRunning = Boolean(data.running);
+      remainingSeconds = Number(data.remaining_seconds || 0);
+      renderRefreshButton();
+
+      const currentStatus = data.last_status || 'idle';
+      if (notifyIfFinished && wasRunning && !isRefreshRunning && currentStatus !== lastObservedStatus) {
+        if (currentStatus === 'success') {
+          showStatus(data.last_message || 'Harmonogram został zaktualizowany.', 'success');
+          await reloadScheduleData();
+        } else if (currentStatus === 'error') {
+          showStatus(data.last_message || 'Błąd podczas aktualizacji.', 'error');
+        }
+      }
+      lastObservedStatus = currentStatus;
+    }
+
+    async function syncGlobalRefreshStatus() {
+      try {
+        const res = await fetch('/api/status', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        await applyGlobalState(data, true);
+      } catch (err) {
+        console.error('Błąd pobierania statusu odświeżania:', err);
+      }
     }
 
     function updateIcsLink() {
@@ -373,26 +460,41 @@
     });
 
     refreshBtn.addEventListener('click', async () => {
+      if (isRefreshRunning || remainingSeconds > 0) return;
+
       refreshBtn.disabled = true;
       refreshBtnText.textContent = 'Aktualizowanie...';
+
       try {
         const res = await fetch('/api/refresh', { method: 'POST' });
         const data = await res.json();
-        showStatus(data.message || 'Zakończono', !res.ok);
+        await applyGlobalState(data, false);
+
         if (res.ok) {
-          await loadToks();
-          await refreshGroupsForSelectedTok();
-          if (calendar) calendar.refetchEvents();
+          showStatus(data.message || 'Zakończono', 'success');
+          await reloadScheduleData();
+        } else if (res.status === 429 || res.status === 409) {
+          showStatus(data.message || 'Aktualizacja ograniczona czasowo.', 'warn');
+        } else {
+          showStatus(data.message || 'Błąd podczas aktualizacji.', 'error');
         }
       } catch (err) {
-        showStatus('Błąd połączenia podczas aktualizacji.', true);
-      } finally {
-        refreshBtn.disabled = false;
-        refreshBtnText.textContent = 'Odśwież plan';
+        showStatus('Błąd połączenia podczas aktualizacji.', 'error');
+        await syncGlobalRefreshStatus();
       }
     });
 
+    setInterval(() => {
+      if (!isRefreshRunning && remainingSeconds > 0) {
+        remainingSeconds -= 1;
+        renderRefreshButton();
+      }
+    }, 1000);
+
+    setInterval(syncGlobalRefreshStatus, 10000);
+
     document.addEventListener('DOMContentLoaded', async () => {
+      await syncGlobalRefreshStatus();
       await loadToks();
       await refreshGroupsForSelectedTok();
 
