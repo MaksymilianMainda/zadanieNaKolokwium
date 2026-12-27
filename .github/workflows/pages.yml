@@ -1,0 +1,52 @@
+name: Publish timetable
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [stable]
+  schedule:
+    - cron: "0 1 * * *"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  APP_DIR: timetable-app
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v5
+        with:
+          path: ${{ env.APP_DIR }}/harmonogramy_raw
+          key: schedule-${{ github.run_id }}
+          restore-keys: schedule-
+      - run: pip install playwright flask apscheduler icalendar tzdata
+      - run: playwright install --with-deps chromium
+      - run: python build_site.py
+        working-directory: ${{ env.APP_DIR }}
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: ${{ env.APP_DIR }}/site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
