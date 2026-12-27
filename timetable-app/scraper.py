@@ -15,7 +15,7 @@ from profiler import span
 
 logger = logging.getLogger(__name__)
 
-SHOW_BROWSER = False
+SHOW_BROWSER = True
 CONCURRENCY = 3
 ATTEMPTS = 3
 TIMEOUT_SECONDS = 300
