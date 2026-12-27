@@ -1,274 +1,311 @@
 import asyncio
+import csv
+import glob
+import io
 import logging
 import os
 import re
 from datetime import datetime
 from urllib.parse import urljoin
 
-import pandas as pd
 from playwright.async_api import async_playwright
+
+import profiler
+from profiler import span
 
 logger = logging.getLogger(__name__)
 
+SHOW_BROWSER = False
+CONCURRENCY = 1
+ATTEMPTS = 3
+TIMEOUT_SECONDS = 300
+
 BASE_URL = "https://harmonogramy.ideis.pl"
 INDEX_URL = (
-    "https://harmonogramy.ideis.pl/Plany/ZnajdzTok"
+    f"{BASE_URL}/Plany/ZnajdzTok"
     "?TrybStudiowId=-1&WydzialId=5453&naborId=-1&kierunekId=&specjalnoscId="
 )
-CONCURRENCY = 5
+LINK_SELECTOR = 'a[href*="/Plany/PlanyTokow/"]'
+HEADLESS = SHOW_BROWSER
+TIMEOUT_MS = TIMEOUT_SECONDS * 1000
+MAX_FAILED_RATIO = 0.5
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+RAW_DIR = os.path.join(BASE_DIR, "harmonogramy_raw")
+MERGED_PATH = os.path.join(BASE_DIR, "harmonogram_all.csv")
+TRACE_PATH = os.path.join(BASE_DIR, "trace.json")
 
 
 def get_target_academic_years() -> list[str]:
     now = datetime.now()
-    start_year = now.year if now.month >= 9 else now.year - 1
-    return [f"{start_year}/{start_year + 1}", f"{start_year + 1}/{start_year + 2}"]
+    start = now.year if now.month >= 9 else now.year - 1
+    return [f"{start}/{start + 1}", f"{start + 1}/{start + 2}"]
 
 
-def sanitize_filename(raw_name: str, max_len: int = 140) -> str:
-    name = re.sub(r"<!--.*?-->", "", raw_name, flags=re.DOTALL)
-    name = re.sub(r"(\d{4})/(\d{4})", r"\1-\2", name.strip())
-    name = re.sub(r"\s+", "_", name)
-    name = re.sub(r'[\\/:*?"<>|]+', "_", name)
-    name = re.sub(r"_+", "_", name).strip("_")
-    return name[:max_len].rstrip("_")
+def clean_text(text: str) -> str:
+    return " ".join(re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL).split())
 
 
-def read_schedule_csv(path: str) -> pd.DataFrame | None:
-    if not os.path.exists(path) or os.path.getsize(path) == 0:
-        return None
-
-    df = pd.read_csv(path, sep=None, engine="python", encoding="utf-8-sig")
-    df = df.dropna(how="all")
-    return None if df.empty else df
+def sanitize_filename(raw_name: str, max_len: int = 100) -> str:
+    name = re.sub(r"(\d{4})/(\d{4})", r"\1-\2", clean_text(raw_name))
+    name = re.sub(r'[\\/:*?"<>|\s]+', "_", name)
+    return re.sub(r"_+", "_", name)[:max_len].strip("_")
 
 
-async def accept_cookies(page):
+def read_schedule(path: str) -> list[str]:
+    with open(path, "rb") as f:
+        data = f.read()
     try:
-        accept_btn = page.locator('#modal-container button[name="Action"][value="Accept"]')
-        await accept_btn.wait_for(state="visible", timeout=5000)
-        await accept_btn.click()
-        await page.wait_for_load_state("domcontentloaded", timeout=10000)
-        logger.info("Cookie consent accepted.")
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("cp1250", errors="replace")
+
+    delimiter = ";" if ";" in text else ","
+    lines = []
+    has_classes = False
+    for row in csv.reader(io.StringIO(text, newline=""), delimiter=delimiter):
+        cells = [" ".join(c.split()) for c in row]
+        first = next((c for c in cells if c), None)
+        if first is None:
+            continue
+        has_classes = has_classes or bool(re.match(r"\d{1,2}:\d{2}", first))
+        buffer = io.StringIO()
+        csv.writer(buffer, delimiter=delimiter, lineterminator="").writerow(cells)
+        lines.append(buffer.getvalue())
+    return lines if has_classes else []
+
+
+def cached_files(tok_id: str) -> list[str]:
+    return glob.glob(os.path.join(RAW_DIR, f"*_{glob.escape(tok_id)}.csv"))
+
+
+async def block_assets(route):
+    if route.request.resource_type in {"image", "media", "font"}:
+        await route.abort()
+    else:
+        await route.continue_()
+
+
+async def accept_cookies(page, timeout: int = 5000) -> bool:
+    button = page.locator('#modal-container button[name="Action"][value="Accept"]')
+    try:
+        await button.wait_for(state="visible", timeout=timeout)
     except Exception:
-        logger.debug("Cookie modal did not appear or was already dismissed.")
+        return False
+    async with page.expect_navigation(wait_until="domcontentloaded", timeout=TIMEOUT_MS):
+        await button.click()
+    return True
 
 
-async def collect_tok_links(page, target_years: list[str]) -> list[dict]:
-    logger.info(f"Navigating to index page: {INDEX_URL}")
-    await page.goto(INDEX_URL, timeout=30000, wait_until="domcontentloaded")
-    await accept_cookies(page)
+async def open_page(page, url: str, cookie_timeout: int):
+    with span("goto"):
+        await page.goto(url, timeout=TIMEOUT_MS, wait_until="domcontentloaded")
+    with span("cookies"):
+        accepted = await accept_cookies(page, cookie_timeout)
+    if accepted:
+        with span("goto"):
+            await page.goto(url, timeout=TIMEOUT_MS, wait_until="domcontentloaded")
 
-    if "/Plany/ZnajdzTok" not in page.url:
-        logger.info(f"Redirected to {page.url} after cookie consent. Returning to index page...")
-        await page.goto(INDEX_URL, timeout=30000, wait_until="domcontentloaded")
 
-    await page.wait_for_selector('a[href*="/Plany/PlanyTokow/"]', timeout=20000)
-
+async def collect_tok_links(context, target_years: list[str]) -> list[dict]:
+    page = await context.new_page()
     discovered: dict[str, dict] = {}
-    page_num = 1
+    try:
+        await open_page(page, INDEX_URL, 5000)
+        await page.wait_for_selector(LINK_SELECTOR, timeout=TIMEOUT_MS)
+        page_num = 1
 
-    while True:
-        logger.info(f"Scanning directory page {page_num}...")
-        links = page.locator('a[href*="/Plany/PlanyTokow/"]')
-        count = await links.count()
-
-        page_has_any_year = False
-        page_matches = 0
-
-        for i in range(count):
-            link = links.nth(i)
-            href = await link.get_attribute("href")
-            if not href:
-                continue
-
-            link_text = " ".join((await link.inner_text()).split())
-            row_text = re.sub(
-                r"<!--.*?-->",
-                "",
-                await link.locator("xpath=ancestor::tr[1]").inner_text(),
-                flags=re.DOTALL,
+        while True:
+            logger.info(f"Scanning directory page {page_num}...")
+            rows = await page.eval_on_selector_all(
+                LINK_SELECTOR,
+                """links => links.map(a => ({
+                    href: a.getAttribute('href'),
+                    text: a.innerText,
+                    row: (a.closest('tr') || a).innerText
+                }))""",
             )
-            row_text = " ".join(row_text.split())
 
-            has_year_tag = bool(re.search(r"20\d{2}/20\d{2}", row_text))
-            if has_year_tag:
-                page_has_any_year = True
+            for row in rows:
+                row_text = clean_text(row["row"])
+                years = re.findall(r"20\d{2}/20\d{2}", row_text)
+                if years and not set(years) & set(target_years):
+                    continue
 
-            matches_year = any(yr in row_text for yr in target_years)
-
-            if not has_year_tag or matches_year:
-                page_matches += 1
-                tok_id = href.rstrip("/").split("/")[-1]
-                label = link_text
-                year_match = re.search(r"20\d{2}/20\d{2}\s*(?:Zima|Lato)?", row_text, re.I)
-                if year_match and year_match.group(0).split()[0] not in label:
-                    label = f"{label} {year_match.group(0).strip()}"
+                tok_id = row["href"].rstrip("/").split("/")[-1]
+                label = clean_text(row["text"])
+                term = re.search(r"(20\d{2}/20\d{2})\s*(?:Zima|Lato)?", row_text, re.I)
+                if term and term.group(1) not in label:
+                    label = f"{label} {term.group(0).strip()}"
 
                 discovered[tok_id] = {
                     "id": tok_id,
                     "name": label,
-                    "url": urljoin(BASE_URL, href),
+                    "url": urljoin(BASE_URL, row["href"]),
                 }
 
-        if page_has_any_year and page_matches == 0:
-            logger.info(f"No matching years found on page {page_num}; stopping pagination.")
-            break
-
-        next_btn = page.locator("#gridViewZnajdzTok_DXPagerBottom_PBN:not(.dxp-disabledButton)")
-
-        if await next_btn.count() > 0 and await next_btn.is_visible():
-            first_href_before = await page.locator('a[href*="/Plany/PlanyTokow/"]').first.get_attribute("href")
-            await next_btn.click()
-            try:
-                await page.wait_for_function(
-                    """(prev) => {
-                        const el = document.querySelector('a[href*="/Plany/PlanyTokow/"]');
-                        return el && el.getAttribute('href') !== prev;
-                    }""",
-                    arg=first_href_before,
-                    timeout=10000,
-                )
-                page_num += 1
-            except Exception:
-                logger.warning("Timed out waiting for next page to load; stopping pagination.")
+            next_btn = page.locator("#gridViewZnajdzTok_DXPagerBottom_PBN:not(.dxp-disabledButton)")
+            if not (await next_btn.count() and await next_btn.is_visible()):
                 break
-        else:
-            break
 
-    logger.info(f"Found {len(discovered)} matching groups for years {target_years}.")
+            await next_btn.click()
+            await page.wait_for_function(
+                """([selector, prev]) => {
+                    const el = document.querySelector(selector);
+                    return el && el.getAttribute('href') !== prev;
+                }""",
+                arg=[LINK_SELECTOR, rows[0]["href"]],
+                timeout=TIMEOUT_MS,
+            )
+            page_num += 1
+    finally:
+        await page.close()
+
+    logger.info(f"Found {len(discovered)} groups for {target_years}.")
     return list(discovered.values())
 
 
-async def scrape_single_tok(page, tok: dict, raw_dir: str) -> pd.DataFrame | None:
+async def scrape_single_tok(page, tok: dict) -> list[str]:
     tok_id = tok["id"]
-    await page.goto(tok["url"], timeout=30000, wait_until="domcontentloaded")
-    await accept_cookies(page)
+    await open_page(page, tok["url"], 1000)
 
-    if f"/Plany/PlanyTokow/{tok_id}" not in page.url:
-        logger.info(f"[{tok_id}] Redirected to {page.url} after cookie consent. Returning to schedule...")
-        await page.goto(tok["url"], timeout=30000, wait_until="domcontentloaded")
-
-    raw_label = tok["name"]
-    if not raw_label or raw_label.isdigit() or len(raw_label) < 5:
+    if len(tok["name"]) < 5 or tok["name"].isdigit():
         for selector in ["h2", "h3", "h1", ".title", "#title"]:
-            el = page.locator(selector).first
-            if await el.count() > 0:
-                heading_text = " ".join((await el.inner_text()).split())
-                if len(heading_text) > 5:
-                    raw_label = heading_text
-                    tok["name"] = raw_label
+            heading = page.locator(selector).first
+            if await heading.count():
+                text = clean_text(await heading.inner_text())
+                if len(text) > 5:
+                    tok["name"] = text
                     break
 
-    safe_name = sanitize_filename(raw_label) or tok_id
-    save_path = os.path.join(raw_dir, f"harmonogram_{safe_name}.csv")
-    temp_path = f"{save_path}.tmp"
+    with span("select_term"):
+        radio = page.locator("#RadioList_Termin3")
+        label = page.locator('label[for="RadioList_Termin3"]')
+        if await label.is_visible():
+            await label.click()
+        if not await radio.is_checked():
+            await radio.check(force=True)
 
-    logger.info(f"[{tok_id}] Scraping: '{raw_label}' -> '{os.path.basename(save_path)}'")
+    with span("search"):
+        async with page.expect_response(
+            lambda r: "PlanyTokowGridCustom" in r.url and r.status == 200, timeout=TIMEOUT_MS
+        ):
+            await page.locator("#SzukajLogout").click()
 
-    radio = page.locator("#RadioList_Termin3")
-    label = page.locator('label[for="RadioList_Termin3"]')
-    if await label.is_visible():
-        await label.click()
-    else:
-        await radio.click(force=True)
-    if not await radio.is_checked():
-        await radio.check(force=True)
+    with span("loading_panel"):
+        try:
+            await page.locator("#gridViewPlanyTokow_LPV").wait_for(state="hidden", timeout=TIMEOUT_MS)
+        except Exception:
+            logger.debug(f"[{tok_id}] Loading panel still visible.")
 
-    async with page.expect_response(
-        lambda r: "PlanyTokowGridCustom" in r.url and r.status == 200,
-        timeout=30000,
-    ):
-        await page.locator("#SzukajLogout").click()
+    if await page.locator("#gridViewPlanyTokow_DXEmptyRow").is_visible():
+        for path in cached_files(tok_id):
+            os.remove(path)
+        logger.info(f"[{tok_id}] No data.")
+        return []
 
-    await page.wait_for_timeout(800)
+    with span("export_csv"):
+        async with page.expect_download(timeout=TIMEOUT_MS) as info:
+            await page.get_by_role("link", name=re.compile(r"Zapisz jako Csv", re.I)).click()
+        download = await info.value
 
-    async with page.expect_download(timeout=20000) as download_info:
-        await page.get_by_role("link", name=re.compile(r"Zapisz jako Csv", re.I)).click()
+    temp_path = os.path.join(RAW_DIR, f"{tok_id}.tmp")
+    try:
+        with span("save_parse"):
+            await download.save_as(temp_path)
+            lines = read_schedule(temp_path)
+        if not lines:
+            raise ValueError("downloaded CSV contains no classes")
 
-    download = await download_info.value
-    await download.save_as(temp_path)
-
-    df = read_schedule_csv(temp_path)
-    if df is None:
+        name = sanitize_filename(tok["name"])
+        save_path = os.path.join(RAW_DIR, f"harmonogram_{name}_{tok_id}.csv")
+        for path in cached_files(tok_id):
+            os.remove(path)
+        os.replace(temp_path, save_path)
+    finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
-        logger.warning(f"[{tok_id}] Schedule empty. Skipping.")
-        return None
 
-    os.replace(temp_path, save_path)
-    df.insert(0, "NazwaToku", tok["name"])
-    df.insert(0, "TokId", tok["id"])
-    logger.info(f"[{tok_id}] Saved {len(df)} rows -> {save_path}")
-    return df
+    logger.info(f"[{tok_id}] Saved {len(lines)} lines.")
+    return lines
 
 
-async def worker(semaphore: asyncio.Semaphore, context, tok: dict, raw_dir: str) -> pd.DataFrame | None:
-    async with semaphore:
-        page = await context.new_page()
-        try:
-            for attempt in range(1, 3):
-                try:
-                    return await scrape_single_tok(page, tok, raw_dir)
-                except Exception as e:
-                    if attempt == 1:
-                        logger.warning(f"[{tok['id']}] Attempt 1 failed ({e}); retrying...")
-                    else:
-                        logger.error(f"[{tok['id']}] Failed to scrape {tok['name']}: {e}")
-            return None
-        finally:
-            await page.close()
+async def worker(lanes: asyncio.Queue, context, tok: dict) -> tuple[dict, list[str], bool]:
+    slot = await lanes.get()
+    profiler.lane.set(slot)
+    try:
+        for attempt in range(1, ATTEMPTS + 1):
+            page = await context.new_page()
+            try:
+                with span("group", tok=tok["id"], attempt=attempt):
+                    return tok, await scrape_single_tok(page, tok), True
+            except Exception as e:
+                logger.warning(f"[{tok['id']}] Attempt {attempt}/{ATTEMPTS} failed: {e}")
+            finally:
+                await page.close()
+            if attempt < ATTEMPTS:
+                with span("retry_sleep"):
+                    await asyncio.sleep(2 ** attempt)
+
+        cached = cached_files(tok["id"])
+        logger.error(f"[{tok['id']}] Failed, {'using cached data' if cached else 'no cache'}.")
+        return tok, read_schedule(cached[0]) if cached else [], False
+    finally:
+        lanes.put_nowait(slot)
 
 
-def merge_dataframes(frames: list[pd.DataFrame], merged_path: str):
-    if not frames:
-        logger.warning("No DataFrames to merge.")
-        return
+def write_merged(results: list[tuple[dict, list[str], bool]]):
+    rows = [(tok["id"], tok["name"], line) for tok, lines, _ in results for line in lines]
+    if not rows:
+        raise RuntimeError("No schedule data scraped; keeping the previous CSV.")
 
-    temp_merged = f"{merged_path}.tmp"
-    merged_df = pd.concat(frames, ignore_index=True)
-    merged_df.to_csv(temp_merged, index=False, encoding="utf-8-sig")
-    os.replace(temp_merged, merged_path)
-    logger.info(f"Master CSV ({len(merged_df)} rows) written to: {merged_path}")
+    temp_path = f"{MERGED_PATH}.tmp"
+    with open(temp_path, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["TokId", "NazwaToku", "raw_line"])
+        writer.writerows(rows)
+    os.replace(temp_path, MERGED_PATH)
+    logger.info(f"Master CSV ({len(rows)} lines) written to {MERGED_PATH}")
 
 
 async def run():
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    raw_dir = os.path.join(base_dir, "harmonogramy_raw")
-    merged_path = os.path.join(base_dir, "harmonogram_all.csv")
-    os.makedirs(raw_dir, exist_ok=True)
-
+    os.makedirs(RAW_DIR, exist_ok=True)
     target_years = get_target_academic_years()
-    logger.info(f"Starting full-school scraper for academic years: {target_years} (concurrency={CONCURRENCY})")
+    logger.info(f"Scraping {target_years} (concurrency={CONCURRENCY})")
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=False,
-            args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
-        )
-        context = await browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            ),
-            viewport={"width": 1280, "height": 800},
-            accept_downloads=True,
-        )
-        index_page = await context.new_page()
-
+        with span("launch"):
+            browser = await p.chromium.launch(
+                headless=HEADLESS,
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
+            )
         try:
-            toks = await collect_tok_links(index_page, target_years)
-            await index_page.close()
+            context = await browser.new_context(
+                viewport={"width": 1280, "height": 800},
+                accept_downloads=True,
+            )
+            context.set_default_timeout(TIMEOUT_MS)
+            await context.route("**/*", block_assets)
 
-            semaphore = asyncio.Semaphore(CONCURRENCY)
-            tasks = [worker(semaphore, context, tok, raw_dir) for tok in toks]
-            results = await asyncio.gather(*tasks)
+            with span("index"):
+                toks = await collect_tok_links(context, target_years)
+            if not toks:
+                raise RuntimeError("No groups found; the site layout may have changed.")
 
-            frames = [df for df in results if df is not None]
-            merge_dataframes(frames, merged_path)
-            logger.info(f"Done! Scraped {len(frames)}/{len(toks)} groups.")
-
+            lanes = asyncio.Queue()
+            for slot in range(1, CONCURRENCY + 1):
+                lanes.put_nowait(slot)
+            results = await asyncio.gather(*(worker(lanes, context, t) for t in toks))
         finally:
             await browser.close()
+            profiler.save(TRACE_PATH)
+
+    failed = sum(not ok for _, _, ok in results)
+    if failed > len(results) * MAX_FAILED_RATIO:
+        raise RuntimeError(f"{failed}/{len(results)} groups failed; keeping the previous CSV.")
+
+    write_merged(results)
+    logger.info(f"Done: {len(results) - failed} OK, {failed} failed.")
 
 
 if __name__ == "__main__":

@@ -81,12 +81,19 @@
       text-decoration: line-through;
       opacity: 0.85;
     }
+    select, input, button, a { min-height: 2.5rem; }
+    :focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+    @media (max-width: 640px) {
+      .fc .fc-toolbar { flex-wrap: wrap; gap: .5rem; }
+      .fc .fc-toolbar-title { font-size: 1rem; }
+      .fc .fc-button { padding: .35rem .6rem; }
+    }
   </style>
 </head>
 <body class="min-h-screen flex flex-col">
 
   <!-- Top Bar -->
-  <header class="border-b border-zinc-800 bg-zinc-950/90 sticky top-0 z-30 backdrop-blur">
+  <header class="border-b border-zinc-800 bg-zinc-950/90 sm:sticky top-0 z-30 backdrop-blur">
     <div class="max-w-7xl mx-auto px-4 py-3 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
       <div class="flex items-center justify-between">
         <div>
@@ -96,17 +103,26 @@
       </div>
 
       <!-- Controls -->
-      <div class="flex flex-wrap items-center gap-2.5">
+      <div class="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
+        <input id="tok-search" type="search" placeholder="Szukaj kierunku" aria-label="Szukaj kierunku"
+          class="col-span-2 bg-zinc-900 border border-zinc-700 text-sm rounded-lg px-3 sm:w-44" />
         <!-- Tok / Kierunek selector -->
-        <div class="flex flex-col sm:flex-row sm:items-center gap-1">
+        <div class="col-span-2 flex flex-col">
           <label for="tok-select" class="text-xs text-zinc-400 sr-only">Kierunek / Tok</label>
           <select
             id="tok-select"
-            class="bg-zinc-900 border border-zinc-700 text-zinc-100 text-sm rounded-lg px-3 py-1.5 max-w-xs sm:max-w-sm focus:outline-none focus:border-sky-500"
+            class="bg-zinc-900 border border-zinc-700 text-zinc-100 text-sm rounded-lg px-3 py-1.5 w-full sm:max-w-sm focus:outline-none focus:border-sky-500"
           >
             <option value="">Ładowanie toków...</option>
           </select>
         </div>
+
+        <select id="mode-select" aria-label="Tryb studiów"
+          class="bg-zinc-900 border border-zinc-700 text-zinc-100 text-sm rounded-lg px-3 py-1.5">
+          <option value="all">Wszystkie tryby</option>
+          <option value="S">Stacjonarne (S)</option>
+          <option value="N">Niestacjonarne (N)</option>
+        </select>
 
         <!-- Group selector -->
         <div class="flex flex-col sm:flex-row sm:items-center gap-1">
@@ -123,7 +139,7 @@
         <a
           id="ics-download-btn"
           href="/api/calendar.ics"
-          class="inline-flex items-center gap-1.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-sm font-medium px-3 py-1.5 rounded-lg transition"
+          class="inline-flex items-center justify-center gap-1.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-sm font-medium px-3 py-1.5 rounded-lg transition"
           title="Pobierz lub zasubskrybuj plik kalendarza .ics"
         >
           <span>Eksport .ics</span>
@@ -134,7 +150,7 @@
           id="refresh-btn"
           type="button"
           disabled
-          class="inline-flex items-center gap-1.5 bg-sky-600 hover:bg-sky-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium px-3 py-1.5 rounded-lg transition"
+          class="inline-flex items-center justify-center gap-1.5 bg-sky-600 hover:bg-sky-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-medium px-3 py-1.5 rounded-lg transition"
         >
           <span id="refresh-btn-text">Ładowanie...</span>
         </button>
@@ -151,6 +167,14 @@
     </div>
   </header>
 
+  <div class="max-w-7xl w-full mx-auto px-4 pt-4">
+    <button id="next-class" type="button" class="hidden w-full text-left border-l-4 bg-zinc-900 rounded-r-lg px-4 py-3">
+      <span id="next-when" class="block text-sm text-zinc-400"></span>
+      <span id="next-subject" class="block text-lg font-semibold text-white leading-snug"></span>
+      <span id="next-room" class="block text-sm text-zinc-300"></span>
+    </button>
+  </div>
+
   <!-- Calendar Container -->
   <main class="flex-1 max-w-7xl w-full mx-auto px-4 py-4">
     <div class="bg-zinc-950 border border-zinc-800 rounded-xl p-3 sm:p-4 shadow-xl">
@@ -159,14 +183,14 @@
   </main>
 
   <!-- Event Details Modal -->
-  <div id="event-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+  <div id="event-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/70 backdrop-blur-sm p-4">
     <div class="bg-zinc-900 border border-zinc-700 rounded-xl max-w-md w-full p-5 shadow-2xl">
       <div class="flex items-start justify-between gap-3 border-b border-zinc-800 pb-3">
         <div>
           <span id="modal-badge" class="inline-block text-[11px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-sky-500/20 text-sky-300 mb-1">Zajęcia</span>
           <h2 id="modal-title" class="text-base font-bold text-white leading-snug">Przedmiot</h2>
         </div>
-        <button id="modal-close" type="button" class="text-zinc-400 hover:text-white text-xl leading-none px-1">&times;</button>
+        <button id="modal-close" type="button" aria-label="Zamknij" class="min-w-[2.5rem] text-zinc-400 hover:text-white text-2xl leading-none px-1">&times;</button>
       </div>
 
       <dl class="mt-4 space-y-2.5 text-sm">
@@ -209,7 +233,66 @@
     const modal = document.getElementById('event-modal');
     const modalClose = document.getElementById('modal-close');
 
+    const STORAGE_VIEW_KEY = 'dsw_view';
+    const tokSearch = document.getElementById('tok-search');
+    const nextBtn = document.getElementById('next-class');
+    const STORAGE_MODE_KEY = 'dsw_mode';
+    const modeSelect = document.getElementById('mode-select');
+    modeSelect.value = localStorage.getItem(STORAGE_MODE_KEY) || 'all';
+    let allToks = [];
+    let shownEvents = [];
+    let nextEvent = null;
     let calendar = null;
+
+    function getMode(name) {
+      const match = name.match(/\s([SN])\s+(?:lic|mgr|jmgr|inż|\d)/i);
+      return match ? match[1].toUpperCase() : '';
+    }
+
+    function renderTokOptions(selected) {
+      const mode = modeSelect.value;
+      const words = tokSearch.value.toLowerCase().split(/\s+/).filter(Boolean);
+      const matches = allToks.filter(t =>
+        (mode === 'all' || getMode(t.name) === mode) &&
+        (String(t.id) === selected || words.every(w => t.name.toLowerCase().includes(w))));
+      tokSelect.replaceChildren(...matches.map(t => new Option(t.name, t.id)));
+      if (matches.some(t => String(t.id) === selected)) tokSelect.value = selected;
+    }
+
+    function renderNextClass() {
+      const now = new Date();
+      nextEvent = shownEvents
+        .filter(e => !e.extendedProps.isCanceled && new Date(e.end) > now)
+        .sort((a, b) => a.start.localeCompare(b.start))[0];
+      nextBtn.classList.toggle('hidden', !nextEvent);
+      if (!nextEvent) return;
+      const start = new Date(nextEvent.start);
+      const day = start.toLocaleDateString('pl-PL', { weekday: 'long', day: 'numeric', month: 'long' });
+      const p = nextEvent.extendedProps;
+      const lead = start <= now ? 'Trwa teraz' : 'Następne zajęcia';
+      document.getElementById('next-when').textContent = `${lead}: ${day}, ${p.startTime}–${p.endTime}`;
+      document.getElementById('next-subject').textContent = p.subject;
+      document.getElementById('next-room').textContent = p.room;
+      nextBtn.style.borderColor = nextEvent.backgroundColor;
+    }
+
+    nextBtn.addEventListener('click', () => {
+      calendar.gotoDate(nextEvent.start);
+      document.getElementById('calendar').scrollIntoView({ behavior: 'smooth' });
+    });
+    tokSearch.addEventListener('input', () => {
+      const before = tokSelect.value;
+      renderTokOptions(before);
+    });
+    setInterval(renderNextClass, 60000);
+
+    modeSelect.addEventListener('change', () => {
+      const before = tokSelect.value;
+      localStorage.setItem(STORAGE_MODE_KEY, modeSelect.value);
+      tokSearch.value = '';
+      renderTokOptions(before);
+      if (tokSelect.value !== before) tokSelect.dispatchEvent(new Event('change'));
+    });
     let remainingSeconds = 0;
     let isRefreshRunning = false;
     let lastObservedStatus = 'idle';
@@ -354,14 +437,8 @@
           return;
         }
 
-        tokSelect.innerHTML = toks
-          .map(t => `<option value="${t.id}">${t.name}</option>`)
-          .join('');
-
-        const savedTok = localStorage.getItem(STORAGE_TOK_KEY);
-        if (savedTok && toks.some(t => String(t.id) === String(savedTok))) {
-          tokSelect.value = savedTok;
-        }
+        allToks = toks;
+        renderTokOptions(localStorage.getItem(STORAGE_TOK_KEY) || String(toks[0].id));
 
         const selectedOption = tokSelect.options[tokSelect.selectedIndex];
         subtitleEl.textContent = selectedOption ? selectedOption.text : '';
@@ -410,6 +487,9 @@
       if (props.isCanceled) {
         badge.textContent = 'Odwołane';
         badge.className = 'inline-block text-[11px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-red-500/20 text-red-300 mb-1';
+      } else if (props.isDistance) {
+        badge.textContent = 'Zdalnie';
+        badge.className = 'inline-block text-xs font-semibold px-2 py-0.5 rounded bg-violet-500/20 text-violet-300 mb-1';
       } else if (props.isLecture) {
         badge.textContent = 'Wykład';
         badge.className = 'inline-block text-[11px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-sky-500/20 text-sky-300 mb-1';
@@ -462,8 +542,9 @@
     refreshBtn.addEventListener('click', async () => {
       if (isRefreshRunning || remainingSeconds > 0) return;
 
-      refreshBtn.disabled = true;
-      refreshBtnText.textContent = 'Aktualizowanie...';
+      isRefreshRunning = true;
+      lastObservedStatus = 'running';
+      renderRefreshButton();
 
       try {
         const res = await fetch('/api/refresh', { method: 'POST' });
@@ -504,7 +585,9 @@
       calendar = new FullCalendar.Calendar(calendarEl, {
         locale: 'pl',
         firstDay: 1,
-        initialView: isMobile ? 'listWeek' : 'timeGridWeek',
+        initialView: localStorage.getItem(STORAGE_VIEW_KEY) || (isMobile ? 'listWeek' : 'timeGridWeek'),
+        datesSet: (info) => localStorage.setItem(STORAGE_VIEW_KEY, info.view.type),
+        noEventsContent: 'Brak zajęć w tym tygodniu',
         headerToolbar: {
           left: 'prev,next today',
           center: 'title',
@@ -518,6 +601,8 @@
         events: async (info, successCallback, failureCallback) => {
           try {
             const events = await fetchFilteredEvents();
+            shownEvents = events;
+            renderNextClass();
             successCallback(events);
           } catch (err) {
             failureCallback(err);
@@ -530,6 +615,17 @@
       });
 
       calendar.render();
+
+      let touchX = 0, touchY = 0;
+      calendarEl.addEventListener('touchstart', e => {
+        touchX = e.touches[0].clientX;
+        touchY = e.touches[0].clientY;
+      }, { passive: true });
+      calendarEl.addEventListener('touchend', e => {
+        const dx = e.changedTouches[0].clientX - touchX;
+        const dy = e.changedTouches[0].clientY - touchY;
+        if (Math.abs(dx) > 70 && Math.abs(dx) > 2 * Math.abs(dy)) calendar[dx < 0 ? 'next' : 'prev']();
+      }, { passive: true });
     });
   </script>
 </body>

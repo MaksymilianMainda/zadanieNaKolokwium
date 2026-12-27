@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 try:
     from scraper import run as run_scraper
 except ImportError:
-    logger.warning("scraper.py not found. Background updates will be disabled.")
+    logger.exception("Could not import scraper. Background updates disabled.")
     run_scraper = None
 
 app = Flask(__name__)
