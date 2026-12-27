@@ -1,0 +1,6 @@
+__pycache__/
+.venv/
+.idea/
+timetable-app/harmonogramy_raw/
+trace.json
+*.tmp
